@@ -1,0 +1,10 @@
+{
+  "taxonomy": "../inputs/taxonomy",
+  "reference_species": "../inputs/reference_species.tsv",
+  "kraken_contigs": "../inputs/contigs.kraken",
+  "kraken_reads": "../inputs/pairs.kraken",
+  "contig_counts": "../inputs/mapped.idxstats.tsv",
+  "bam": "../inputs/mapped.primary.bam",
+  "prodigal_faa": "../inputs/genes.faa",
+  "diamond": "../inputs/proteins.species.tsv"
+}

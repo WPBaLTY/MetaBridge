@@ -1,0 +1,6 @@
+dataset	scope	accession	parent_accession	url
+CAMI II Marine	Marine challenge reads and gold standards	10.4126/FRL01-006425521		https://doi.org/10.4126/FRL01-006425521
+CAMI II Plant	Plant-associated challenge reads and gold standards	10.4126/FRL01-006425521		https://doi.org/10.4126/FRL01-006425521
+ZymoBIOMICS sequencing project	Project containing the Even and Log mock-community runs	PRJEB29504		https://www.ebi.ac.uk/ena/browser/view/PRJEB29504
+ZymoBIOMICS Even	Even mock-community sequencing run	ERR2984773	PRJEB29504	https://www.ebi.ac.uk/ena/browser/view/ERR2984773
+ZymoBIOMICS Log	Log mock-community sequencing run	ERR2935805	PRJEB29504	https://www.ebi.ac.uk/ena/browser/view/ERR2935805

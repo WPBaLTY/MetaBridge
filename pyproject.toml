@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "metabridge"
+version = "1.0.0"
+description = "Open-world metagenomic profiling from nucleotide and protein evidence"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.14"
+authors = [
+    {name = "Peibo Wang"},
+    {name = "Yongcan Zhou"},
+    {name = "Dongdong Zhang"},
+]
+dependencies = [
+    "numpy==2.2.6",
+    "pandas==2.3.3",
+    "pysam==0.24.1",
+]
+
+[project.optional-dependencies]
+plot = ["matplotlib>=3.8,<4"]
+test = ["pytest>=8,<10"]
+
+[project.urls]
+Repository = "https://github.com/WPBaLTY/MetaBridge"
+
+[tool.setuptools]
+packages = ["metabridge_core"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+extend-exclude = ["metabridge_core"]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "E501", "F", "I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["metabridge_core"]
+known-local-folder = ["profile_io", "check_benchmark"]

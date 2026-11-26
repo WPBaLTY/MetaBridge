@@ -1,0 +1,13 @@
+{
+  "spatial_windows": 10,
+  "spatial_min_window_frac": 0.25,
+  "known_species_kmer_frac": 0.5,
+  "novel_min_pident": 65.0,
+  "synteny_window": 2,
+  "length_correction": false,
+  "verbose": false,
+  "aai_gate_on_absent_genus": true,
+  "family_identity_cut": 80.0,
+  "em_tol": 1e-9,
+  "em_max_iter": 500
+}

@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "Please cite this software when using MetaBridge."
+type: software
+title: "MetaBridge: open-world metagenomic profiling and contig anchoring via hierarchical nucleotide–protein mixture inference"
+authors:
+  - given-names: Peibo
+    family-names: Wang
+  - given-names: Yongcan
+    family-names: Zhou
+  - given-names: Dongdong
+    family-names: Zhang
+version: "1.0.0"
+license: MIT
+repository-code: "https://github.com/WPBaLTY/MetaBridge"

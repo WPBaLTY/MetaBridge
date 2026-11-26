@@ -1,0 +1,5 @@
+include CITATION.cff environment.yml requirements.txt
+recursive-include scripts *.py README.md
+recursive-include configs *.json
+recursive-include manifests *.sha256 *.tsv
+recursive-include tests *.py
