@@ -18,9 +18,13 @@ class ReproducibilityTests(unittest.TestCase):
             entries[name] = digest
         actual = {
             p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in (root / "metabridge_core").glob("*.py")
+            for directory in ("metabridge_core", "metabridge_cli")
+            for p in (root / directory).glob("*.py")
         }
-        self.assertEqual(len(entries), 16)
+        parameters = root / "metabridge_cli/community_parameters.json"
+        actual[parameters.relative_to(root).as_posix()] = hashlib.sha256(
+            parameters.read_bytes()
+        ).hexdigest()
         self.assertEqual(entries, actual)
 
     def setUp(self):

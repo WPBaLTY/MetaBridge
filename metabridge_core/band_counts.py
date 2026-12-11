@@ -11,6 +11,7 @@ from typing import Dict, Iterable, Tuple
 import numpy as np
 
 from .deconvolution import identity_band
+from .read_ids import fragment_id
 
 
 def band_counts_all_genera(
@@ -19,6 +20,7 @@ def band_counts_all_genera(
     known_species: Iterable[int],
     taxonomy,
     min_pident: float = 55.0,
+    qname_mode: str = "mate_normalized",
 ) -> Dict[int, Tuple[np.ndarray, int]]:
     """One-pass band counts, conditioned on the read's global best hit.
 
@@ -56,7 +58,7 @@ def band_counts_all_genera(
             g = int(mg.group(1))
             if g not in genera:
                 continue
-            q = p[0]
+            q = fragment_id(p[0], qname_mode)
             prev = best.get(q)
             if prev is None or bitscore > prev[0]:
                 best[q] = (bitscore, g, int(mt.group(1)), pident)

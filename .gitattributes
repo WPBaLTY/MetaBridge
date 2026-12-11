@@ -1,2 +1,3 @@
 * text=auto eol=lf
 metabridge_core/*.py -text
+metabridge_cli/*.py -text

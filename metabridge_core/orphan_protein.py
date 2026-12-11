@@ -18,6 +18,9 @@ from typing import Dict, Iterable, Optional, Tuple
 
 import numpy as np
 
+from .read_ids import fragment_id
+from .segment_ledger import load_orphan_map, open_text
+
 
 def orphan_protein_counts(
     blastx_path: str,
@@ -26,6 +29,10 @@ def orphan_protein_counts(
     min_pident: float = 55.0,
     min_bitscore_ratio: float = 0.9,
     within_species_pident: float = 97.0,
+    qname_mode: str = "mate_normalized",
+    recruited=(),
+    orphan_id_map=None,
+    genus_of=None,
 ) -> Dict[str, object]:
     """Return per-genus orphan pair counts split by protein identity.
 
@@ -42,8 +49,9 @@ def orphan_protein_counts(
     novel = {int(g) for g in novel_genera}
     known = {int(g) for g in known_genera}
 
-    per_query_best: Dict[str, Tuple[float, int, float]] = {}
-    with open(blastx_path) as f:
+    aliases = load_orphan_map(orphan_id_map) if qname_mode != "literal" else {}
+    per_query_best = {}
+    with open_text(blastx_path) as f:
         for line in f:
             p = line.rstrip("\n").split("\t")
             if len(p) < 6:
@@ -56,35 +64,50 @@ def orphan_protein_counts(
             if pident < min_pident:
                 continue
             mg = re.search(r"genus:(\d+)", subject)
-            if not mg:
+            mt = re.search(r"taxid:(\d+)", subject)
+            tid = int(mt[1]) if mt else None
+            g = int(mg[1]) if mg else (genus_of or {}).get(tid)
+            if not g:
                 continue
-            g = int(mg.group(1))
+            if qname_mode != "literal":
+                q = fragment_id(aliases.get(q, q), qname_mode)
+                if q in recruited:
+                    continue
             prev = per_query_best.get(q)
             if prev is None or bitscore > prev[0]:
-                per_query_best[q] = (bitscore, g, pident)
+                per_query_best[q] = (bitscore, g, pident, tid)
 
-    per_pair: Dict[str, Tuple[float, int, float]] = {}
-    for q, (bs, g, pid) in per_query_best.items():
-        pair = q.rsplit("_", 1)[0]
+    per_pair = {}
+    for q, (bs, g, pid, tid) in per_query_best.items():
+        if qname_mode == "literal":
+            pair = q.rsplit("_", 1)[0]  # v1.0.0 segment labels
+        else:
+            pair = q
         prev = per_pair.get(pair)
         if prev is None or bs > prev[0]:
-            per_pair[pair] = (bs, g, pid)
+            per_pair[pair] = (bs, g, pid, tid)
 
     novel_counts: Dict[int, float] = defaultdict(float)
     known_counts: Dict[int, float] = defaultdict(float)
-    novel_hi: Dict[int, float] = defaultdict(float)
-    for pair, (bs, g, pid) in per_pair.items():
-        if g in novel:
-            # genus-level identity => unconserved congener => novel evidence
-            if pid < within_species_pident:
-                novel_counts[g] += 1.0
-            else:
-                # near-identical to a DB species: this read is from that species
-                known_counts[g] += 1.0
-        elif g in known:
+    assignments = {}
+    species_by_pair = {}
+    for pair, (bs, g, pid, tid) in per_pair.items():
+        if g in novel and pid < within_species_pident:
+            novel_counts[g] += 1.0
+            kind = "novel"
+        elif g in novel or g in known:
             known_counts[g] += 1.0
+            kind = "known"
+        else:
+            continue
+        if qname_mode != "literal":
+            assignments[pair] = (kind, g)
+            if kind == "known" and tid and (genus_of or {}).get(tid) == g:
+                species_by_pair[pair] = tid
     return {
         "novel_counts": dict(novel_counts),
         "known_counts": dict(known_counts),
         "n_pairs_scored": len(per_pair),
+        "assignments": assignments,
+        "assigned_species": species_by_pair,
     }

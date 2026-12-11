@@ -32,6 +32,7 @@ from typing import Dict, Iterable, Optional, Tuple
 import numpy as np
 
 from .likelihood import TaxaSpace
+from .read_ids import fragment_id
 
 
 def within_genus_shares(
@@ -44,6 +45,7 @@ def within_genus_shares(
     latent_prior: float = 1.0,
     strain_identity_cut: float = 97.0,
     strain_holdouts: Optional[Iterable[int]] = None,
+    qname_mode: str = "mate_normalized",
 ) -> Tuple[Dict[object, float], Dict[object, int]]:
     """Return (share per node, raw read counts per node) for one genus.
 
@@ -72,7 +74,7 @@ def within_genus_shares(
             p = line.rstrip("\n").split("\t")
             if len(p) < 6:
                 continue
-            q, subject = p[0], p[1]
+            q, subject = fragment_id(p[0], qname_mode), p[1]
             try:
                 pident, bitscore = float(p[2]), float(p[4])
             except ValueError:
@@ -112,12 +114,88 @@ def within_genus_shares(
     return shares, dict(raw)
 
 
+def within_genus_shares_from_contig_and_orphan(
+    protein_features,
+    contig_weights,
+    active_genera,
+    genus_of,
+    orphan_prot_known,
+    orphan_prot_novel,
+    within_species_pident=97.0,
+    latent_prior=1.0,
+    orphan_known_species=None,
+    return_vote_totals=False,
+):
+    """Fragment-equivalent shares for each active genus with usable evidence.
+
+    Each recruited contig contributes its weight once, regardless of its gene
+    count. An ambiguous genus supplies no genus-specific evidence. Within
+    the chosen genus an exact species-score tie splits the weight equally.
+    Known orphan counts are genus totals *including* individually identified
+    species. Only the unplaced remainder is apportioned from local evidence.
+    """
+    active = set(active_genera)
+    members = defaultdict(list)
+    for species, genus in genus_of.items():
+        if genus in active and species > 0:
+            members[genus].append(species)
+    counts = defaultdict(Counter)
+    for cid, feat in protein_features.items():
+        weight = contig_weights.get(cid, 0.0)
+        if weight <= 0 or not feat.genus_support:
+            continue
+        best = max(feat.genus_support.values())
+        genera = [g for g, score in feat.genus_support.items() if score == best]
+        if len(genera) != 1 or genera[0] not in active:
+            continue
+        g = genera[0]
+        if feat.median_pident < within_species_pident:
+            counts[g]["NOVEL"] += weight
+        else:
+            scores = {s: v for s, v in feat.species_support.items() if genus_of.get(s) == g}
+            if scores:
+                top = max(scores.values())
+                ties = [s for s, score in scores.items() if score == top]
+                for species in ties:
+                    counts[g][species] += weight / len(ties)
+
+    contig_votes = {g: sum(group.values()) for g, group in counts.items()}
+    vote_totals = {}
+    placed = Counter()
+    for species, weight in (orphan_known_species or {}).items():
+        genus = genus_of.get(species)
+        if genus in active:
+            placed[genus] += weight
+            counts[genus][species] += weight
+
+    shares = {}
+    for g in active:
+        group = counts[g]
+        remaining = orphan_prot_known.get(g, 0.0) - placed[g]
+        if remaining < 0:
+            raise ValueError(f"Species-resolved orphan total exceeds the known total for genus {g}")
+        siblings = members[g]
+        if remaining and siblings:
+            total = sum(group[s] for s in siblings)
+            for s in siblings:
+                group[s] += remaining * (group[s] / total if total else 1.0 / len(siblings))
+        group["NOVEL"] = (group["NOVEL"] + orphan_prot_novel.get(g, 0.0)) * latent_prior
+        total = sum(group.values())
+        if total:
+            shares[g] = {node: v / total for node, v in group.items() if v > 0}
+            vote_totals[g] = (contig_votes.get(g, 0.0),
+                              orphan_prot_known.get(g, 0.0) + orphan_prot_novel.get(g, 0.0))
+    return (shares, vote_totals) if return_vote_totals else shares
+
+
 def rebalance_pi(
     pi: np.ndarray,
     space: TaxaSpace,
     shares_by_genus: Dict[int, Dict[object, float]],
     taxonomy,
     preserve_genus_total: bool = True,
+    cap_known_at_em: bool = False,
+    update_weights=None,
 ) -> np.ndarray:
     """Redistribute each genus' total mass according to ``shares_by_genus``.
 
@@ -129,7 +207,10 @@ def rebalance_pi(
     """
     pi = pi.copy()
     for g, shares in shares_by_genus.items():
-        if not shares:
+        fraction = 1.0 if update_weights is None else update_weights[g]
+        if not 0.0 <= fraction <= 1.0:
+            raise ValueError(f"Invalid within-genus update weight for {g}")
+        if not shares or fraction == 0.0:
             continue
         members = [sp for sp in space.known_species
                    if taxonomy.ancestor_at_rank(sp, "genus") == g]
@@ -142,9 +223,21 @@ def rebalance_pi(
         avail = sum(shares.get("NOVEL" if n == g else n, 0.0) for n in valid)
         if avail <= 0:
             continue
+        excess = 0.0
         for n in valid:
             key = "NOVEL" if n == g else n
-            pi[space.idx(n)] = total * shares.get(key, 0.0) / avail
+            loc = space.idx(n)
+            proposed = total * shares.get(key, 0.0) / avail
+            if fraction < 1.0:
+                proposed = pi[loc] + fraction * (proposed - pi[loc])
+            if cap_known_at_em and n != g:
+                excess += max(0.0, proposed - pi[loc])
+                proposed = min(proposed, pi[loc])
+            pi[loc] = proposed
+        if excess:
+            if g not in space.novel_genera:
+                raise ValueError(f"Protected redistribution requires an unresolved state for genus {g}")
+            pi[space.idx(g)] += excess
         # only renormalise when we are allowed to move mass between genera
         if not preserve_genus_total:
             s = pi.sum()

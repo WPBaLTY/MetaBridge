@@ -34,7 +34,6 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.tax.ancestor_at_rank(11, "genus"), 3)
         self.assertIsNone(self.tax.ancestor_at_rank(71, "family"))
 
-    @unittest.expectedFailure
     def test_lca_of_sibling_species_is_their_shared_genus(self):
         taxonomy = Taxonomy(
             {1: 1, 3: 1, 10: 3, 11: 3},
@@ -43,6 +42,11 @@ class EvidenceTests(unittest.TestCase):
             {1: [3], 3: [10, 11]},
         )
         self.assertEqual(taxonomy.lca([10, 11]), 3)
+        self.assertEqual(taxonomy.lca([11, 10, 3]), 3)
+        self.assertEqual(taxonomy.lca([11, 11]), 11)
+        self.assertEqual(taxonomy.lca([11, 1]), 1)
+        self.assertEqual(taxonomy.lca([11, 999]), 1)
+        self.assertEqual(taxonomy.lca([]), 1)
 
     def test_species_and_family_fractions_include_unclassified_positions(self):
         record = "C\tfragment\t11\t130\t11:25 2:25 0:50"

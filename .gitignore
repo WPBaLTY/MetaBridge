@@ -10,6 +10,9 @@
 !/environment.yml
 !/metabridge_core/
 !/metabridge_core/*.py
+!/metabridge_cli/
+!/metabridge_cli/*.py
+!/metabridge_cli/community_parameters.json
 !/scripts/
 !/scripts/*.py
 !/scripts/README.md

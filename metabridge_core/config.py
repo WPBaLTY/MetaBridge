@@ -123,6 +123,8 @@ class MetaBridgeConfig:
     # Re-derive the split from read-level protein identity, which does not
     # depend on assembly. Measured effect: novel retention 20-40% -> 60-90%.
     within_genus_rebalance: bool = True
+    # None selects this source only when the full translated-read stream is absent.
+    use_contig_orphan_rebalance: bool | None = None
     # Identity cut that splits a read-level protein hit into "belongs to a known
     # congener" vs "belongs to an unsequenced congener". Calibrated on the
     # 30-genome benchmark by sweeping 85-97%: below the cut, 92-97% of reads are
@@ -248,6 +250,16 @@ class MetaBridgeConfig:
     # ---- runtime ----
     threads: int = 8
     verbose: bool = True
+    qname_mode: str = "mate_normalized"
+    enable_concordant_species_rescue: bool = True
+    concordant_rescue_min_species_frac: float = 0.10
+    concordant_rescue_min_clade_frac: float = 0.50
+    concordant_rescue_min_scored_genes: int = 1
+
+    def __post_init__(self):
+        from .read_ids import QNAME_MODES
+        if self.qname_mode not in QNAME_MODES:
+            raise ValueError(f"Unknown qname_mode: {self.qname_mode!r}")
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -30,6 +30,7 @@ import pandas as pd
 import pysam
 
 from metabridge_core.likelihood import TaxaSpace
+from metabridge_core.read_ids import fragment_id
 
 
 def collect_orphans(
@@ -39,6 +40,7 @@ def collect_orphans(
     taxonomy,
     activated_genera,
     known_species,
+    qname_mode="mate_normalized",
 ) -> Dict[str, object]:
     """Classify orphan reads into: known-species calls, mixed calls, genus
     tokens, dark."""
@@ -47,7 +49,7 @@ def collect_orphans(
         bam = pysam.AlignmentFile(bam_path, "rb")
         for rec in bam:
             if not rec.is_unmapped:
-                mapped.add(rec.query_name)
+                mapped.add(fragment_id(rec.query_name, qname_mode))
         bam.close()
 
     known = set(int(x) for x in known_species)
@@ -62,9 +64,11 @@ def collect_orphans(
         p = line.rstrip("\n").split("\t")
         if len(p) < 3:
             continue
-        qn = p[1]
+        qn = fragment_id(p[1], qname_mode)
         if qn in mapped:
             continue
+        if qname_mode != "literal":
+            mapped.add(qn)
         n += 1
         flag, tid_s = p[0], p[2]
         try:

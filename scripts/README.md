@@ -23,12 +23,13 @@ and accepts SVG, PDF or 600 dpi PNG output.
 | `kraken_contigs` | Standard five-column Kraken 2 output for the complete assembly, including unclassified contigs and k-mer runs. |
 | `kraken_reads` | Standard Kraken 2 paired output, one row per input read pair, with a unique pair identifier and two lengths separated by a vertical bar. |
 | `contig_counts` | Four-column SAMtools idxstats output corresponding to the recruitment BAM. |
-| `bam` | BAM of mapped primary segments aligned to the same assembly. Read names must match the pair identifiers in the Kraken output. |
+| `bam` | BAM of mapped primary segments aligned to the same assembly. Read names must match the pair identifiers in the Kraken output after applying the selected `--qname-mode`. |
 | `prodigal_faa` | Prodigal protein FASTA with coordinates in the headers. Removing the final underscore and gene number from a query ID must yield its assembly contig ID. |
 | `diamond` | Headerless DIAMOND blastp rows in the order `qseqid sseqid pident length bitscore evalue`. Project reference accessions to species with the same taxonomy, retain hits to registry species and include `taxid:<species_taxid>` in each subject ID. Preserve row order for tied scores. |
 
-The runner reads existing upstream evidence; it does not assemble reads, classify
-reads with Kraken 2 or build databases. A candidate genus needs at least two
+This prepared-evidence command reads the upstream outputs from a single sample.
+For paired FASTQ, the installed `metabridge run` command generates these inputs.
+A candidate genus needs at least two
 registry species and support from at least three contigs. Each supporting contig
 has a known-species k-mer fraction below 0.50, at least two protein-supported
 genes, a best identity in [65, 96.5) percent and at least 0.60 of its protein
@@ -41,8 +42,7 @@ the admission decision. `spectrum.tsv` gives each model state's share of the
 full fitted mixture, including dark mass. `fit.json` gives convergence,
 iteration count, active genus taxids and total observation weight. The
 community fit uses read-pair equivalents as its weight unit. These weights do
-not establish the species identity of an unresolved observation. Memory use
-depends on the number of observations and states in the dense model.
+not establish the species identity of an unresolved observation.
 
 ## Controlled benchmark
 

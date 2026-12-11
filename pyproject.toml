@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metabridge"
-version = "1.0.0"
+version = "1.2.0"
 description = "Open-world metagenomic profiling from nucleotide and protein evidence"
 readme = "README.md"
 license = "MIT"
@@ -25,11 +25,17 @@ dependencies = [
 plot = ["matplotlib>=3.8,<4"]
 test = ["pytest>=8,<10"]
 
+[project.scripts]
+metabridge = "metabridge_core.cli:main"
+
 [project.urls]
 Repository = "https://github.com/WPBaLTY/MetaBridge"
 
 [tool.setuptools]
-packages = ["metabridge_core"]
+packages = ["metabridge_core", "metabridge_cli"]
+
+[tool.setuptools.package-data]
+metabridge_cli = ["community_parameters.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

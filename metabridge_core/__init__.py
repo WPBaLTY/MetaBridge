@@ -18,4 +18,4 @@ __all__ = [
     "annotate_genes", "module4_metrics",
 ]
 
-__version__ = "0.3.0"
+__version__ = "1.2.0"

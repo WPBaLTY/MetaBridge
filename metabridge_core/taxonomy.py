@@ -59,14 +59,12 @@ class Taxonomy:
     def lca(self, taxids: Sequence[int]) -> int:
         if not taxids:
             return 1
-        paths = [self.lineage(t) for t in taxids]
-        lca = paths[0][0]
-        for depth in range(1, min(len(p) for p in paths)):
-            candidates = {p[depth] for p in paths}
-            if len(candidates) == 1:
-                lca = candidates.pop()
-            else:
+        paths = [reversed(self.lineage(t)) for t in taxids]
+        lca = 1
+        for ancestors in zip(*paths):
+            if len(set(ancestors)) != 1:
                 break
+            lca = ancestors[0]
         return lca
 
     def is_descendant_of(self, tid: int, ancestor: int) -> bool:

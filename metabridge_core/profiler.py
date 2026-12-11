@@ -14,10 +14,11 @@ import pandas as pd
 from .config import MetaBridgeConfig
 from .likelihood import (
     DNAFeature, ProteinFeature, RouteDecision, TaxaSpace,
-    adaptive_alpha, build_likelihood, build_protein_features, read_diamond_hits,
+    likelihood_argmax, build_likelihood, build_protein_features, read_diamond_hits,
     read_kraken_contigs, read_prodigal_coords, route_contig,
 )
 from .open_world_em import EMResult, Observation, OpenWorldEM
+from .read_ids import fragment_id
 from .taxonomy import Taxonomy
 from .taxon_function import GeneAnnotation, annotate_genes, module4_metrics
 
@@ -34,6 +35,8 @@ class ProfilerResult:
     observations: List[Observation]
     stats: Dict[str, object]
     routes: Dict[str, RouteDecision]
+    contig_anchors: List[dict]
+    gene_coords: Dict[str, Tuple[int, int, str]]
 
 
 class MetaBridgeProfiler:
@@ -147,12 +150,15 @@ class MetaBridgeProfiler:
         coords = read_prodigal_coords(self.paths["prodigal_faa"])
         raw_hits = read_diamond_hits(self.paths["diamond"], self.known_species)
         prot_feats = build_protein_features(raw_hits, coords, self.tax, cfg)
+        del raw_hits
 
         contig_w: Dict[str, float] = {}
+        lengths = {}
         for line in open(self.paths["contig_counts"]):
             p = line.rstrip("\n").split("\t")
             if len(p) >= 4 and p[0] != "*":
                 contig_w[p[0]] = int(p[2]) / 2.0
+                lengths[p[0]] = int(p[1])
 
         obs: List[Observation] = []
         routes: Dict[str, RouteDecision] = {}
@@ -162,19 +168,19 @@ class MetaBridgeProfiler:
 
         for cid, dna in dna_feats.items():
             w = contig_w.get(cid, 0.0)
-            if w <= 0:
-                continue
             prot = prot_feats.get(cid)
             route = route_contig(dna, prot, self.space, self.tax, cfg)
-            lik = build_likelihood(dna, prot, route, self.space, cfg)
+            lik = build_likelihood(dna, prot, route, self.space, cfg, sparse=True)
             n_genes = prot.n_genes if prot else 0
             best_pid = prot.best_pident if prot else 0.0
             obs.append(Observation(
-                name=cid, weight=w, likelihood=lik, source="contig",
+                name=cid, weight=w, likelihood=lik, source="contig" if w else "unweighted_contig",
                 contig_len=dna.length, n_genes=n_genes,
                 species_frac=dna.species_frac, best_pident=best_pid,
             ))
             routes[cid] = route
+            if w == 0:
+                continue
             layer_weight[route.layer] += w
             layer_contigs[route.layer] += 1
             alphas.append(route.alpha)
@@ -190,6 +196,7 @@ class MetaBridgeProfiler:
         # This is the single biggest accuracy lever: on this benchmark it moves
         # known-species L1 from 33 pp to ~11 pp.
         read_prot_prior: Dict[int, float] = {}
+        known_species_set = set(self.known_species)
         reads_blastx = self.paths.get("reads_blastx")
         if cfg.use_read_protein_prior and reads_blastx and os.path.exists(reads_blastx):
             best_hit: Dict[str, Tuple[float, int]] = {}
@@ -198,7 +205,7 @@ class MetaBridgeProfiler:
                     p = line.rstrip("\n").split("\t")
                     if len(p) < 6:
                         continue
-                    q, subject = p[0], p[1]
+                    q, subject = fragment_id(p[0], cfg.qname_mode), p[1]
                     try:
                         pident, bitscore = float(p[2]), float(p[4])
                     except ValueError:
@@ -213,7 +220,7 @@ class MetaBridgeProfiler:
                     if not mt:
                         continue
                     tid = int(mt.group(1))
-                    if tid not in set(self.known_species):
+                    if tid not in known_species_set:
                         continue
                     prev = best_hit.get(q)
                     if prev is None or bitscore > prev[0]:
@@ -236,16 +243,21 @@ class MetaBridgeProfiler:
         # partition, never to stack.
         mapped = set()
         import pysam
-        if os.path.exists(self.paths["bam"]):
+        if self.paths.get("mapped_segments"):
+            from .segment_ledger import mapped_segments
+            mapped.update(fragment_id(q, cfg.qname_mode)
+                          for q, _ in mapped_segments(self.paths["mapped_segments"]))
+        elif self.paths.get("bam") and os.path.exists(self.paths["bam"]):
             bam = pysam.AlignmentFile(self.paths["bam"], "rb")
             for rec in bam:
                 if not rec.is_unmapped:
-                    mapped.add(rec.query_name)
+                    mapped.add(fragment_id(rec.query_name, cfg.qname_mode))
             bam.close()
 
-        activated_genera = {r.node for r in routes.values() if r.layer == "genus"}
-        activated_families = {r.node for r in routes.values() if r.layer == "family"}
-        known_set_ref = set(self.known_species)
+        activated_genera = {r.node for cid, r in routes.items()
+                            if contig_w.get(cid, 0) > 0 and r.layer == "genus"}
+        activated_families = {r.node for cid, r in routes.items()
+                              if contig_w.get(cid, 0) > 0 and r.layer == "family"}
 
         # ---- orphan protein rescue (module 1 six-frame translation) ----
         # Identity to the best DB protein separates known-species orphans from
@@ -254,6 +266,9 @@ class MetaBridgeProfiler:
         orphan_prot_novel: Dict[object, float] = {}
         orphan_prot_known: Dict[object, float] = {}
         orphan_prot_scored = 0
+        rescue = {}
+        assigned_species = {}
+        known_orphan_species = Counter()
         blastx_path = self.paths.get("orphans_blastx")
         if blastx_path and os.path.exists(blastx_path):
             from .orphan_protein import orphan_protein_counts
@@ -263,25 +278,42 @@ class MetaBridgeProfiler:
                 known_genera=self.known_genera,
                 min_pident=cfg.orphan_min_pident,
                 within_species_pident=cfg.known_species_pident_floor,
+                qname_mode=cfg.qname_mode, recruited=mapped,
+                orphan_id_map=self.paths.get("orphan_id_map"), genus_of=self.genus_of,
             )
-            orphan_prot_scored = prot_res["n_pairs_scored"]
-            orphan_prot_novel = {g: c for g, c in prot_res["novel_counts"].items()
-                                 if g in activated_genera}
-            orphan_prot_known = dict(prot_res["known_counts"])
+            if cfg.qname_mode == "literal":
+                orphan_prot_scored = prot_res["n_pairs_scored"]
+                orphan_prot_novel = dict(prot_res["novel_counts"])
+                orphan_prot_known = dict(prot_res["known_counts"])
+            else:
+                rescue = prot_res["assignments"]
+                assigned_species = prot_res["assigned_species"]
 
         orphan_sp = Counter()
         orphan_genus = Counter()
         orphan_mixed = Counter()
         orphan_dark = 0.0
         n_orphans = 0
-        known_set = set(self.known_species)
         for line in open(self.paths["kraken_reads"]):
             p = line.rstrip("\n").split("\t")
             if len(p) < 3:
                 continue
-            if p[1] in mapped:
+            name = fragment_id(p[1], cfg.qname_mode)
+            if name in mapped:
                 continue
+            if cfg.qname_mode != "literal":
+                mapped.add(name)
             n_orphans += 1
+            assignment = rescue.pop(name, None)
+            if assignment is not None:
+                kind, genus = assignment
+                target = orphan_prot_novel if kind == "novel" else orphan_prot_known
+                if kind == "novel" or genus in self.known_genera:
+                    target[genus] = target.get(genus, 0.0) + 1.0
+                    if kind == "known" and name in assigned_species:
+                        known_orphan_species[assigned_species[name]] += 1
+                    orphan_prot_scored += 1
+                    continue
             try:
                 tid = int(p[2])
             except ValueError:
@@ -289,7 +321,7 @@ class MetaBridgeProfiler:
             if p[0] != "C" or tid == 0:
                 orphan_dark += 1.0
                 continue
-            if tid in known_set:
+            if tid in known_species_set:
                 g = self.tax.ancestor_at_rank(tid, "genus")
                 if g in activated_genera:
                     orphan_mixed[(tid, g)] += 1.0
@@ -306,15 +338,31 @@ class MetaBridgeProfiler:
                 continue
             orphan_dark += 1.0
 
-        # partition: protein stream owns the pairs it scored, Kraken2 the rest
-        k2_only = max(n_orphans - orphan_prot_scored, 0)
-        k2_total = sum(orphan_sp.values()) + sum(orphan_mixed.values()) + sum(orphan_genus.values())
-        k2_scale = (k2_only / k2_total) if (k2_total > 0 and orphan_prot_scored > 0) else 1.0
+        if (cfg.qname_mode == "mate_normalized" and blastx_path
+                and os.path.isfile(blastx_path) and os.path.getsize(blastx_path)
+                and not orphan_prot_scored):
+            import warnings
+            warnings.warn("Nonempty orphan protein evidence produced zero matched, eligible physical "
+                          "fragments. For anonymous query IDs, supply orphan_id_map with columns "
+                          "anonymous_id and physical_fragment_id; unmatched evidence is excluded.",
+                          RuntimeWarning, stacklevel=2)
+
+        # v1.0 used aggregate scaling for anonymous translated segment IDs.
+        # Normalized mode has already assigned each fragment to a single stream.
+        k2_scale = 1.0
+        if cfg.qname_mode == "literal" and orphan_prot_scored:
+            k2_only = max(n_orphans - orphan_prot_scored, 0)
+            k2_total = sum(orphan_sp.values()) + sum(orphan_mixed.values()) + sum(orphan_genus.values())
+            if k2_total:
+                k2_scale = k2_only / k2_total
         dark_scale = k2_scale
 
+        def equal_support(nodes):
+            indices = tuple(self.space.idx(node) for node in nodes)
+            return indices, (1.0 / len(indices),) * len(indices)
+
         for tid, cnt in orphan_sp.items():
-            lik = np.zeros(len(self.space))
-            lik[self.space.idx(tid)] = 1.0
+            lik = equal_support([tid])
             obs.append(Observation(name=f"orphan_{tid}", weight=cnt * k2_scale,
                                    likelihood=lik, source="orphan"))
         for (tid, g), cnt in orphan_mixed.items():
@@ -325,23 +373,17 @@ class MetaBridgeProfiler:
             # EM resolves the within-genus split from the genus' own contig
             # evidence. Granting the latent node a fixed share here would just
             # re-encode the assumption we are trying to test.
-            lik = np.zeros(len(self.space))
-            for sp in self.known_species:
-                if self.tax.ancestor_at_rank(sp, "genus") == g:
-                    lik[self.space.idx(sp)] = 1.0
-            lik[self.space.idx(g)] = 1.0
-            lik /= lik.sum()
+            members = [sp for sp in self.known_species if self.genus_of.get(sp) == g]
+            lik = equal_support([*members, g])
             obs.append(Observation(name=f"orphan_mixed_{tid}_{g}",
                                    weight=cnt * k2_scale, likelihood=lik, source="orphan"))
         for node, cnt in orphan_genus.items():
-            lik = np.zeros(len(self.space))
-            lik[self.space.idx(node)] = 1.0
+            lik = equal_support([node])
             obs.append(Observation(name=f"orphan_genus_{node}",
                                    weight=cnt * k2_scale, likelihood=lik, source="orphan"))
         for g, cnt in orphan_prot_novel.items():
             if g in self.space.index:
-                lik = np.zeros(len(self.space))
-                lik[self.space.idx(g)] = 1.0
+                lik = equal_support([g])
                 obs.append(Observation(name=f"orphan_protnovel_{g}",
                                        weight=cnt * cfg.orphan_protein_scale,
                                        likelihood=lik, source="orphan"))
@@ -350,15 +392,12 @@ class MetaBridgeProfiler:
                        if self.tax.ancestor_at_rank(sp, "genus") == g]
             if not members:
                 continue
-            lik = np.zeros(len(self.space))
-            for sp in members:
-                lik[self.space.idx(sp)] = 1.0 / len(members)
+            lik = equal_support(members)
             obs.append(Observation(name=f"orphan_protknown_{g}",
                                    weight=cnt * cfg.orphan_protein_scale,
                                    likelihood=lik, source="orphan"))
         if orphan_dark > 0:
-            lik = np.zeros(len(self.space))
-            lik[self.space.idx(self.space.dark)] = 1.0
+            lik = equal_support([self.space.dark])
             obs.append(Observation(name="orphan_dark", weight=orphan_dark * dark_scale,
                                    likelihood=lik, source="orphan_dark"))
 
@@ -376,8 +415,7 @@ class MetaBridgeProfiler:
             scale = prior_budget / raw_total if raw_total > 0 else 0.0
             for tid, cnt in read_prot_prior.items():
                 if tid in self.space.index:
-                    lik = np.zeros(len(self.space))
-                    lik[self.space.idx(tid)] = 1.0
+                    lik = equal_support([tid])
                     w = cnt * scale
                     obs.append(Observation(name=f"readprot_{tid}", weight=w,
                                            likelihood=lik, source="read_prior"))
@@ -392,6 +430,8 @@ class MetaBridgeProfiler:
             "orphan_genus_mass": float(sum(orphan_genus.values())),
             "orphan_dark_mass": float(orphan_dark),
             "orphan_protein_scored": int(orphan_prot_scored),
+            "orphan_protein_unmatched_ids": len(rescue),
+            "qname_mode": cfg.qname_mode,
             "orphan_protein_novel_mass": float(sum(orphan_prot_novel.values())),
             "activated_genera": sorted(int(x) for x in activated_genera),
             "read_prior_mass": float(read_prior_mass),
@@ -419,7 +459,7 @@ class MetaBridgeProfiler:
             if rb_path and os.path.exists(rb_path):
                 all_counts = band_counts_all_genera(
                     rb_path, self.space.novel_genera, self.known_species,
-                    self.tax, min_pident=cfg.read_prior_min_pident)
+                    self.tax, min_pident=cfg.read_prior_min_pident, qname_mode=cfg.qname_mode)
                 for g, (counts, n_hits) in all_counts.items():
                     if n_hits <= 0 or g not in self.space.index:
                         continue
@@ -440,19 +480,14 @@ class MetaBridgeProfiler:
                     for o in obs:
                         if o.source != "contig":
                             continue
-                        if int(np.argmax(o.likelihood)) in genus_idx:
+                        if likelihood_argmax(o.likelihood, len(self.space)) in genus_idx:
                             obs_mass += o.weight
                     if obs_mass <= 0:
                         continue
                     w_novel = res.novel_fraction * obs_mass * cfg.deconvolution_em_weight
                     if w_novel <= 0:
                         continue
-                    lik = np.zeros(len(self.space))
-                    lik[self.space.idx(g)] = 1.0
-                    for sp in self.known_species:
-                        if self.tax.ancestor_at_rank(sp, "genus") == g and sp in self.space.index:
-                            lik[self.space.idx(sp)] = 1.0
-                    lik /= lik.sum()
+                    lik = (genus_idx, [1.0 / len(genus_idx)] * len(genus_idx))
                     obs.append(Observation(name=f"deconv_{g}", weight=w_novel,
                                            likelihood=lik, source="deconv"))
                     deconv_info[str(g)] = {
@@ -468,10 +503,30 @@ class MetaBridgeProfiler:
         # Kept for the ablation only. It overwrites the EM's split using a hard
         # identity threshold; v0.5's injected observation is the default path.
         if not cfg.use_deconvolution and cfg.within_genus_rebalance:
-            from .rebalance import within_genus_shares, rebalance_pi
+            from .rebalance import within_genus_shares, within_genus_shares_from_contig_and_orphan, rebalance_pi
             rb_path = self.paths.get("reads_blastx")
-            if rb_path and os.path.exists(rb_path):
-                shares_by_genus = {}
+            full_reads = bool(rb_path and os.path.isfile(rb_path) and os.path.getsize(rb_path))
+            shares_by_genus = {}
+            cap_known_at_em = False
+            update_weights = None
+            if cfg.use_contig_orphan_rebalance is True or (not full_reads and cfg.use_contig_orphan_rebalance is None):
+                shares_by_genus, vote_totals = within_genus_shares_from_contig_and_orphan(
+                    prot_feats, contig_w, activated_genera,
+                    {t: self.genus_of[t] for t in self.known_species if t in self.genus_of},
+                    orphan_prot_known, orphan_prot_novel, within_species_pident=cfg.known_species_pident_floor,
+                    orphan_known_species=known_orphan_species, return_vote_totals=True,
+                )
+                update_weights = {g: orphan / (contig + orphan)
+                                  for g, (contig, orphan) in vote_totals.items()}
+                stats["rebalance_source"] = "contig_and_orphan"
+                # Contig protein scores already contributed to the fitted evidence.
+                # Reuse them to withhold unsupported mass without boosting a named sister.
+                cap_known_at_em = True
+                stats["rebalance_constraint"] = "orphan_weighted_known_species_em_upper_bound"
+                stats["rebalance_vote_totals"] = {g: {"contig": c, "orphan": o}
+                                                  for g, (c, o) in vote_totals.items()}
+            elif full_reads:
+                stats["rebalance_source"] = "full_translated_reads"
                 for g in self.space.novel_genera:
                     shares, _raw = within_genus_shares(
                         rb_path, g, self.known_species, self.tax,
@@ -480,26 +535,46 @@ class MetaBridgeProfiler:
                         latent_prior=cfg.within_genus_latent_prior,
                         strain_identity_cut=cfg.strain_identity_cut,
                         strain_holdouts=self.strain_holdouts,
+                        qname_mode=cfg.qname_mode,
                     )
                     if shares:
                         shares_by_genus[g] = shares
                         deconv_info[f"rebalance_{g}"] = {
                             str(k): round(v, 4) for k, v in shares.items()}
-                if shares_by_genus:
-                    base_pi = result.pi.copy()
-                    result.pi = rebalance_pi(base_pi, self.space, shares_by_genus, self.tax)
-                    result.pre_rebalance_pi = base_pi
+            if shares_by_genus:
+                base_pi = result.pi.copy()
+                result.pi = rebalance_pi(base_pi, self.space, shares_by_genus, self.tax,
+                                         preserve_genus_total=True, cap_known_at_em=cap_known_at_em,
+                                         update_weights=update_weights)
+                result.pre_rebalance_pi = base_pi
 
         # contig host assignment from the posterior
         contig_host: Dict[str, Tuple[object, float]] = {}
-        for o, g in zip(obs, result.gamma):
-            if o.source != "contig":
+        anchors = []
+        states = {n: "KNOWN_SPECIES" for n in self.space.known_species}
+        states.update(dict.fromkeys(self.space.novel_genera, "NOVEL_G"))
+        states.update(dict.fromkeys(self.space.novel_families, "NOVEL_F"))
+        states[self.space.dark] = "DARK"
+        host_indices, host_probabilities = result.decode_hosts_at(result.pi)
+        for o, i, probability in zip(obs, host_indices, host_probabilities):
+            if o.source not in ("contig", "unweighted_contig"):
                 continue
-            i = int(np.argmax(g))
             node = self.space.nodes[i]
-            if node == self.space.dark:
-                continue
-            contig_host[o.name] = (node, float(g[i]))
+            taxid = None if node == self.space.dark else node
+            route = routes[o.name]
+            anchors.append(dict(contig_id=o.name, length=o.contig_len, weight=o.weight,
+                                species_frac=o.species_frac, best_pident=o.best_pident,
+                                route_layer=route.layer, route_reason=route.reason,
+                                taxid=taxid, state=states[node], posterior=float(probability)))
+            if taxid is not None:
+                contig_host[o.name] = (taxid, float(probability))
+
+        for cid in sorted(lengths.keys() - routes.keys()):
+            prot = prot_feats.get(cid)
+            anchors.append(dict(contig_id=cid, length=lengths[cid], weight=contig_w[cid],
+                                species_frac=None, best_pident=prot.best_pident if prot else None,
+                                route_layer=None, route_reason="missing_usable_kraken_kmers",
+                                taxid=None, state="UNMODELED", posterior=None))
 
         annotations = annotate_genes(prot_feats, contig_host, result.pi,
                                      self.space, self.tax, cfg)
@@ -510,7 +585,8 @@ class MetaBridgeProfiler:
         return ProfilerResult(pi=result.pi, space=self.space, em=result,
                               scorecard=scorecard, metrics=metrics,
                               annotations=annotations, contig_host=contig_host,
-                              observations=obs, stats=stats, routes=routes)
+                              observations=obs, stats=stats, routes=routes,
+                              contig_anchors=anchors, gene_coords=coords)
 
     # ------------------------------------------------------------------
     def _node_of_species(self, tid: int) -> Optional[object]:

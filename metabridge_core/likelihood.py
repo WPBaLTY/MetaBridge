@@ -25,8 +25,9 @@ from __future__ import annotations
 
 import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from statistics import median
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -52,6 +53,23 @@ class DNAFeature:
     #: fraction of k-mers Kraken2 placed at family/order/class/phylum rather than
     #: at a known species. Non-zero here is the fingerprint of an absent genus.
     family_kmer_frac: float = 0.0
+    # Direct species mass plus assignments to its own ancestral path up to
+    # and including genus. Siblings and assignments above genus are excluded.
+    genus_clade_kmer_frac: Dict[int, float] = field(default_factory=dict)
+
+
+def _species_ancestor_paths(known, taxonomy):
+    paths = {}
+    for species in known:
+        path = []
+        for node in taxonomy.lineage(species)[1:]:
+            path.append(node)
+            if taxonomy.rank.get(node) == "genus":
+                break
+        else:
+            path = []
+        paths[species] = tuple(path)
+    return paths
 
 
 def _window_of(position: int, total: int, n_windows: int) -> int:
@@ -66,6 +84,8 @@ def parse_kraken_contig_line(
     taxonomy: Taxonomy,
     known_species: Iterable[int],
     config: MetaBridgeConfig,
+    *,
+    ancestor_paths=None,
 ) -> Optional[DNAFeature]:
     """Parse one Kraken2 ``--output`` line for a contig.
 
@@ -81,7 +101,7 @@ def parse_kraken_contig_line(
     except ValueError:
         return None
     rle = parts[4]
-    known = set(int(x) for x in known_species)
+    known = known_species if isinstance(known_species, (set, frozenset)) else set(map(int, known_species))
 
     runs: List[Tuple[int, int]] = []
     total = 0
@@ -101,6 +121,7 @@ def parse_kraken_contig_line(
 
     n_windows = max(1, config.spatial_windows)
     raw_species: Dict[int, int] = defaultdict(int)
+    higher_counts: Dict[int, int] = defaultdict(int)
     window_sets: Dict[int, set] = defaultdict(set)
 
     pos = 0
@@ -116,6 +137,8 @@ def parse_kraken_contig_line(
         # higher-level assignments are tracked separately via lineage below
         if tid in known:
             raw_species[tid] += cnt
+        else:
+            higher_counts[tid] += cnt
         pos += cnt
 
     species_mass = sum(raw_species.values())
@@ -130,17 +153,15 @@ def parse_kraken_contig_line(
     # entire genus is missing from the DB: Klebsiella reads are assigned by
     # Kraken2 to Enterobacteriaceae (543) or higher, and the protein layer
     # cannot distinguish them from Escherichia.
-    family_mass = 0
-    for tid, cnt in raw_species.items():
-        pass
-    # raw_species only holds species-level hits, so recompute from the RLE runs
-    family_mass = 0
-    for tid, cnt in runs:
-        if tid == 0 or tid in known:
-            continue
-        if taxonomy.rank.get(tid) in ("family", "order", "class", "phylum"):
-            family_mass += cnt
+    family_mass = sum(cnt for tid, cnt in higher_counts.items()
+                      if taxonomy.rank.get(tid) in ("family", "order", "class", "phylum"))
     family_kmer_frac = family_mass / total
+    if ancestor_paths is None:
+        ancestor_paths = _species_ancestor_paths(raw_species, taxonomy)
+    clade_fractions = {
+        tid: (count + sum(higher_counts.get(a, 0) for a in ancestor_paths[tid])) / total
+        for tid, count in raw_species.items()
+    }
 
     # spatial filter: keep a species only if its k-mers occupy enough windows
     counts: Dict[int, int] = {}
@@ -156,6 +177,7 @@ def parse_kraken_contig_line(
         species_frac=species_frac, spatial_uniformity=spatial_uni,
         raw_species_counts=dict(raw_species), n_windows=n_windows,
         family_kmer_frac=family_kmer_frac,
+        genus_clade_kmer_frac=clade_fractions,
     )
 
 
@@ -166,9 +188,11 @@ def read_kraken_contigs(
     config: MetaBridgeConfig,
 ) -> Dict[str, DNAFeature]:
     feats: Dict[str, DNAFeature] = {}
+    known = frozenset(map(int, known_species))
+    paths = _species_ancestor_paths(known, taxonomy)
     with open(path) as f:
         for line in f:
-            feat = parse_kraken_contig_line(line, taxonomy, known_species, config)
+            feat = parse_kraken_contig_line(line, taxonomy, known, config, ancestor_paths=paths)
             if feat is not None:
                 feats[feat.contig_id] = feat
     return feats
@@ -203,6 +227,9 @@ class ProteinFeature:
     species_support: Dict[int, float]   # species -> summed normalised vote
     genus_support: Dict[int, float]     # genus -> projected summed vote
     family_support: Dict[int, float]    # family -> projected summed vote
+    n_predicted_genes: int = 0
+    median_pident: float = 0.0
+    specific_high_identity_species: frozenset = field(default_factory=frozenset)
 
 
 _COORD_RE = re.compile(r"#\s*(\d+)\s*#\s*(\d+)\s*#")
@@ -261,7 +288,9 @@ def build_protein_features(
     config: MetaBridgeConfig,
 ) -> Dict[str, ProteinFeature]:
     by_contig: Dict[str, List[str]] = defaultdict(list)
+    predicted_counts = Counter()
     for q, (_, _, cid) in coords.items():
+        predicted_counts[cid] += 1
         if q in hits:
             by_contig[cid].append(q)
     for cid in by_contig:
@@ -270,6 +299,8 @@ def build_protein_features(
     out: Dict[str, ProteinFeature] = {}
     for cid, genes in by_contig.items():
         gene_hits: List[GeneHit] = []
+        best_hit_identities = []
+        specific_species = set()
         for q in genes:
             h = hits[q]
             max_bs = max(v[0] for v in h.values())
@@ -278,6 +309,12 @@ def build_protein_features(
             scores = {tid: bs / max_bs for tid, (bs, pid) in h.items()}
             tied = sum(1 for s in scores.values() if s >= config.tied_bitscore_ratio)
             best_node = max(h.items(), key=lambda kv: kv[1][0])[0]
+            # The legacy pident below measures the maximum over all hits.
+            # For species rescue use identity and score from the same hit.
+            best_pid = h[best_node][1]
+            best_hit_identities.append(best_pid)
+            if tied == 1 and best_pid >= config.known_species_pident_floor:
+                specific_species.add(best_node)
             pident = max(v[1] for v in h.values())
             raw_best_bitscore = max(v[0] for v in h.values())
             genus = defaultdict(float)
@@ -318,6 +355,9 @@ def build_protein_features(
             species_support=dict(species_support),
             genus_support=dict(genus_support),
             family_support=dict(family_support),
+            n_predicted_genes=predicted_counts[cid],
+            median_pident=float(median(best_hit_identities)),
+            specific_high_identity_species=frozenset(specific_species),
         )
     return out
 
@@ -362,6 +402,17 @@ class TaxaSpace:
         #: True when some latent genus has no known congener in the DB, i.e. the
         #: dataset contains a whole-genus hold-out. Set by the profiler.
         self.has_absent_genus: bool = False
+        self._rescue_taxonomy = None
+        self._multireference_species = set()
+
+    def has_registered_congener(self, species, taxonomy):
+        if self._rescue_taxonomy is not taxonomy:
+            genera = {sp: taxonomy.ancestor_at_rank(sp, "genus") for sp in self.known_species
+                      if taxonomy.rank.get(sp) == "species"}
+            counts = Counter(g for g in genera.values() if g is not None)
+            self._multireference_species = {sp for sp, genus in genera.items() if counts[genus] >= 2}
+            self._rescue_taxonomy = taxonomy
+        return species in self._multireference_species
 
     def __len__(self) -> int:
         return len(self.nodes)
@@ -383,6 +434,44 @@ def adaptive_alpha(feat: DNAFeature, config: MetaBridgeConfig) -> float:
                 config.alpha_min, config.alpha_max)
     return float(np.clip(a * (0.5 + 0.5 * feat.spatial_uniformity),
                          config.alpha_min, config.alpha_max))
+
+
+def _unique_top(scores):
+    if not scores:
+        return None
+    winner = max(scores, key=scores.get)
+    top_score = scores[winner]
+    if any(other != winner and score == top_score for other, score in scores.items()):
+        return None
+    return winner
+
+
+def concordant_target(dna, prot):
+    """Unique species jointly supported before and after filtering and by proteins."""
+    if prot is None:
+        return None
+    target = _unique_top(dna.raw_species_counts)
+    if target is not None and _unique_top(dna.counts) == target and _unique_top(prot.species_support) == target:
+        return target
+    return None
+
+
+def _concordant_species(dna, prot, space, taxonomy, config):
+    if (not config.enable_concordant_species_rescue or prot is None
+            or not config.concordant_rescue_min_species_frac <= dna.species_frac < config.known_species_kmer_frac
+            or prot.n_genes < config.concordant_rescue_min_scored_genes
+            or not prot.specific_high_identity_species or prot.n_predicted_genes < 1
+            or prot.median_pident < config.known_species_pident_floor):
+        return None
+    target = concordant_target(dna, prot)
+    if target not in prot.specific_high_identity_species or not space.has_registered_congener(target, taxonomy):
+        return None
+    clade = dna.genus_clade_kmer_frac.get(target, 0.0)
+    if clade < config.concordant_rescue_min_clade_frac:
+        return None
+    if prot.n_predicted_genes == 1 and (prot.median_pident < 98.0 or prot.genes[0].best_bitscore < 150):
+        return None
+    return target
 
 
 def route_contig(
@@ -432,6 +521,10 @@ def route_contig(
         if prot.best_pident >= config.family_identity_cut:
             return RouteDecision("species", None, alpha,
                                  "species_kmers_with_congener_pident")
+
+    rescued = _concordant_species(dna, prot, space, taxonomy, config)
+    if rescued is not None:
+        return RouteDecision("species", rescued, alpha, "concordant_clade_species_rescue")
 
     # ---- v0.4: AAI evolutionary-tier routing for the novel branches ----
     # Instead of asking "which genus do the protein hits name?", ask "how
@@ -550,76 +643,90 @@ def route_contig(
     return RouteDecision("dark", None, alpha, "no_supported_layer")
 
 
+@dataclass(frozen=True)
+class SparseLikelihood:
+    """Explicit column values above a shared background (zero for raw evidence)."""
+
+    indices: Sequence[int]
+    values: Sequence[float]
+    background: float = 0.0
+
+    def dense(self, size: int) -> np.ndarray:
+        row = np.full(size, self.background, dtype=float)
+        row[np.asarray(self.indices, dtype=np.intp)] = self.values
+        return row
+
+
+LikelihoodRow = np.ndarray | SparseLikelihood | Tuple[Sequence[int], Sequence[float]]
+
+
+def sparse_parts(row: LikelihoodRow, size: int) -> SparseLikelihood:
+    if isinstance(row, SparseLikelihood):
+        return row
+    if isinstance(row, tuple):
+        return SparseLikelihood(*row)
+    dense = np.asarray(row, dtype=float)
+    if dense.shape != (size,):
+        raise ValueError(f"expected likelihood of shape ({size},), got {dense.shape}")
+    # Existing normalized vectors often have a common, positive noise floor.
+    background = float(dense.min())
+    indices = np.flatnonzero(dense > background)
+    return SparseLikelihood(indices, dense[indices], background)
+
+
+def likelihood_argmax(row: LikelihoodRow, n_taxa: int) -> int:
+    """First maximum as in numpy.argmax, without expanding a sparse row."""
+    if isinstance(row, np.ndarray):
+        return int(np.argmax(row))
+    support = sparse_parts(row, n_taxa)
+    maximum = max(support.values, default=support.background)
+    if maximum <= support.background:
+        return 0
+    return min(i for i, v in zip(support.indices, support.values) if v == maximum)
+
+
 def build_likelihood(
     dna: DNAFeature,
     prot: Optional[ProteinFeature],
     route: RouteDecision,
     space: TaxaSpace,
     config: MetaBridgeConfig,
-) -> np.ndarray:
-    """Likelihood vector over ``space`` consistent with ``route``."""
-    T = len(space)
-    vec = np.zeros(T)
-
+    *,
+    sparse: bool = False,
+) -> np.ndarray | SparseLikelihood:
+    """Build the routed row, retaining the normalized floor on omitted states."""
+    scores: Dict[int, float] = {}
+    dark = space.idx(space.dark)
     if route.layer == "species":
-        # DNA is the anchor; protein refines species within the observed genus
         total = max(dna.total_kmers, 1)
-        for tid, cnt in dna.counts.items():
-            if tid in space.index:
-                vec[space.idx(tid)] = (cnt + 0.5) / total
-        if prot is not None:
-            # multiplicative refinement, normalised so protein cannot rescue an
-            # unsupported species on its own
-            for tid in space.known_species:
-                i = space.idx(tid)
-                if vec[i] > 0:
-                    vec[i] *= (1.0 + prot.species_support.get(tid, 0.0))
-        vec[space.idx(space.dark)] = config.em_pseudocount
-
-    elif route.layer == "genus":
-        # The router has already chosen the latent genus. The likelihood must
-        # make that choice *exclusive*, otherwise the EM is free to move the
-        # mass to a known congener -- which is exactly what happened before this
-        # fix: genus 570 was routed 38 contigs (27.9% of the genus' read weight)
-        # but every one of them had L[570] = 0 because `prot.genus_support`
-        # contains only DB genera (an absent genus can never appear there), so
-        # the row fell through to the dark fallback and the node never
-        # instantiated.
-        #
-        # This is the plan's reef-2 requirement expressed in code: the contig
-        # gate decides *whether* a latent node exists; once it exists the contig
-        # belongs to it and no known species may absorb it.
-        if route.node is not None and route.node in space.index:
-            if getattr(config, "exclusive_latent_likelihood", True):
-                vec[space.idx(route.node)] = 1.0
-                vec[space.idx(space.dark)] = 1e-6
-            else:
-                # legacy shared form: proportional to protein support, which is
-                # empty for an absent genus and therefore falls to dark
-                total = sum(prot.genus_support.values()) + 1e-12 if prot else 1.0
-                for g in space.novel_genera:
-                    if prot is not None and g in prot.genus_support:
-                        vec[space.idx(g)] = prot.genus_support[g] / total
-                vec[space.idx(space.dark)] = 0.02
+        for tid, count in dna.counts.items():
+            if tid in space.index and (route.reason != "concordant_clade_species_rescue" or tid == route.node):
+                score = (count + 0.5) / total
+                if prot is not None and space.idx(tid) < len(space.known_species):
+                    score *= 1.0 + prot.species_support.get(tid, 0.0)
+                scores[space.idx(tid)] = score
+        scores[dark] = config.em_pseudocount
+    elif route.layer in ("genus", "family") and route.node in space.index:
+        if getattr(config, "exclusive_latent_likelihood", True):
+            scores[space.idx(route.node)] = 1.0
+            scores[dark] = 1e-6
         else:
-            vec[space.idx(space.dark)] = 1.0
-
-    elif route.layer == "family":
-        if route.node is not None and route.node in space.index:
-            if getattr(config, "exclusive_latent_likelihood", True):
-                vec[space.idx(route.node)] = 1.0
-                vec[space.idx(space.dark)] = 1e-6
-            else:
-                total = sum(prot.family_support.values()) + 1e-12 if prot else 1.0
-                for f in space.novel_families:
-                    if prot is not None and f in prot.family_support:
-                        vec[space.idx(f)] = prot.family_support[f] / total
-                vec[space.idx(space.dark)] = 0.02
-        else:
-            vec[space.idx(space.dark)] = 1.0
-
+            if prot is not None:
+                votes = prot.genus_support if route.layer == "genus" else prot.family_support
+                total = sum(votes.values()) + 1e-12
+                first = len(space.known_species)
+                middle = first + len(space.novel_genera)
+                lo, hi = (first, middle) if route.layer == "genus" else (middle, dark)
+                for node, value in votes.items():
+                    idx = space.index.get(node, -1)
+                    if lo <= idx < hi:
+                        scores[idx] = value / total
+            scores[dark] = 0.02
     else:
-        vec[space.idx(space.dark)] = 1.0
+        scores[dark] = 1.0
 
-    vec = np.maximum(vec, 1e-12)
-    return vec / vec.sum()
+    floor = 1e-12
+    indices = tuple(i for i, value in scores.items() if value > floor)
+    total = sum(scores[i] for i in indices) + (len(space) - len(indices)) * floor
+    result = SparseLikelihood(indices, tuple(scores[i] / total for i in indices), floor / total)
+    return result if sparse else result.dense(len(space))
